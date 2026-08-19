@@ -2,7 +2,7 @@
 мокаются, чтобы тесты не требовали живого индекса, сети или API-ключа."""
 from __future__ import annotations
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -55,7 +55,9 @@ class TestSearchDocuments:
         assert called_top_k == 20 * 3  # top_k clamped to 20, hybrid_search asked for 3x
 
     def test_raises_helpful_error_when_index_missing(self):
-        with patch.object(server._dense_index, "collection_exists", return_value=False):
+        mock_index = MagicMock()
+        mock_index.collection_exists.return_value = False
+        with patch.object(server, "_get_dense_index", return_value=mock_index):
             with pytest.raises(RuntimeError, match="core.indexing"):
                 server.search_documents("anything")
 
@@ -77,7 +79,9 @@ class TestRerankResults:
             # reverse order to prove the reranker's ordering is what's returned
             return list(reversed([{**c, "score": i} for i, c in enumerate(candidates)]))
 
-        with patch.object(server._reranker, "rerank", side_effect=fake_rerank):
+        mock_reranker = MagicMock()
+        mock_reranker.rerank.side_effect = fake_rerank
+        with patch.object(server, "_get_reranker", return_value=mock_reranker):
             result = server.rerank_results(
                 "query", ["hybrid-search.md", "does-not-exist.md", "reranking.md"]
             )
@@ -86,5 +90,7 @@ class TestRerankResults:
         assert all("title" in r and "snippet" in r for r in result)
 
     def test_empty_doc_ids_returns_empty_list(self):
-        with patch.object(server._reranker, "rerank", return_value=[]):
+        mock_reranker = MagicMock()
+        mock_reranker.rerank.return_value = []
+        with patch.object(server, "_get_reranker", return_value=mock_reranker):
             assert server.rerank_results("query", []) == []

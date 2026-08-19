@@ -26,18 +26,51 @@ from rag_mcp_server.core.retrieval import (
 
 mcp = FastMCP("rag-mcp-server")
 
-# Корпус и BM25-индекс строятся в памяти при старте — это чтение с диска и
-# токенизация, без обращений к OpenAI/Qdrant, поэтому это дёшево и не требует
-# отдельного шага индексации. Dense-индекс (Qdrant) должен быть построен
-# заранее через `python -m rag_mcp_server.core.indexing` (там же живут
-# эмбеддинги, требующие OPENAI_API_KEY и, при первом запуске, сетевых
-# вызовов к OpenAI).
-_docs = load_documents(CONFIG.data_dir)
-_doc_registry = {d["doc_id"]: d for d in _docs}
-_chunks = chunk_documents(_docs, CONFIG)
-_sparse_index = SparseIndex(_chunks)
-_dense_index = DenseIndex(CONFIG)
-_reranker = CrossEncoderReranker(CONFIG.reranker_model)
+# Корпус, BM25- и dense-индекс создаются лениво, при первом вызове tool, а
+# не при импорте модуля. Причина: DenseIndex(CONFIG) в embedded-режиме
+# Qdrant открывает эксклюзивный file-lock на cfg.qdrant_path. `mcp dev`
+# импортирует этот модуль дважды — в самом inspector-процессе и в дочернем
+# `uv run mcp run` — и второй импорт падает с AlreadyLocked, если индекс уже
+# создан на уровне модуля. Геттеры ниже кэшируют результат в глобале, так
+# что инициализация происходит один раз и только тогда, когда какой-то tool
+# реально вызван.
+_docs: list[dict] | None = None
+_doc_registry: dict[str, dict] | None = None
+_chunks: list[dict] | None = None
+_sparse_index: SparseIndex | None = None
+_dense_index: DenseIndex | None = None
+_reranker: CrossEncoderReranker | None = None
+
+
+def _get_doc_registry() -> dict[str, dict]:
+    global _docs, _doc_registry, _chunks
+    if _doc_registry is None:
+        _docs = load_documents(CONFIG.data_dir)
+        _doc_registry = {d["doc_id"]: d for d in _docs}
+        _chunks = chunk_documents(_docs, CONFIG)
+    return _doc_registry
+
+
+def _get_sparse_index() -> SparseIndex:
+    global _sparse_index
+    if _sparse_index is None:
+        _get_doc_registry()  # заполняет _chunks
+        _sparse_index = SparseIndex(_chunks)
+    return _sparse_index
+
+
+def _get_dense_index() -> DenseIndex:
+    global _dense_index
+    if _dense_index is None:
+        _dense_index = DenseIndex(CONFIG)
+    return _dense_index
+
+
+def _get_reranker() -> CrossEncoderReranker:
+    global _reranker
+    if _reranker is None:
+        _reranker = CrossEncoderReranker(CONFIG.reranker_model)
+    return _reranker
 
 
 def _snippet(text: str, length: int = 280) -> str:
@@ -46,7 +79,7 @@ def _snippet(text: str, length: int = 280) -> str:
 
 
 def _require_index() -> None:
-    if not _dense_index.collection_exists():
+    if not _get_dense_index().collection_exists():
         raise RuntimeError(
             f"Qdrant collection '{CONFIG.collection_name}' not found. "
             "Run `python -m rag_mcp_server.core.indexing` first to build the index."
@@ -80,8 +113,11 @@ def search_documents(query: str, top_k: int = 5) -> list[dict]:
     top_k = max(1, min(top_k, 20))
     _require_index()
 
-    chunk_hits = hybrid_search(query, _dense_index, _sparse_index, CONFIG, top_k=top_k * 3)
+    chunk_hits = hybrid_search(
+        query, _get_dense_index(), _get_sparse_index(), CONFIG, top_k=top_k * 3
+    )
 
+    doc_registry = _get_doc_registry()
     best_per_doc: dict[str, dict] = {}
     for hit in chunk_hits:
         doc_id = hit["doc_id"]
@@ -92,7 +128,7 @@ def search_documents(query: str, top_k: int = 5) -> list[dict]:
     return [
         {
             "doc_id": hit["doc_id"],
-            "title": _doc_registry.get(hit["doc_id"], {}).get("title", hit["doc_id"]),
+            "title": doc_registry.get(hit["doc_id"], {}).get("title", hit["doc_id"]),
             "snippet": _snippet(hit["text"]),
             "score": round(hit["score"], 4),
         }
@@ -120,9 +156,10 @@ def get_document(doc_id: str) -> str:
         doc_id, чтобы клиент мог сразу повторить вызов с корректным
         значением.
     """
-    doc = _doc_registry.get(doc_id)
+    doc_registry = _get_doc_registry()
+    doc = doc_registry.get(doc_id)
     if doc is None:
-        available = ", ".join(sorted(_doc_registry))
+        available = ", ".join(sorted(doc_registry))
         return f"Document '{doc_id}' not found. Available doc_ids: {available}"
     return doc["text"]
 
@@ -153,17 +190,18 @@ def rerank_results(query: str, doc_ids: list[str]) -> list[dict]:
         score. score здесь — необязательно вероятность и несравним по
         шкале со score из search_documents() (RRF-скор).
     """
+    doc_registry = _get_doc_registry()
     candidates = [
-        {"doc_id": doc_id, "text": _doc_registry[doc_id]["text"][:2000]}
+        {"doc_id": doc_id, "text": doc_registry[doc_id]["text"][:2000]}
         for doc_id in doc_ids
-        if doc_id in _doc_registry
+        if doc_id in doc_registry
     ]
 
-    ranked = _reranker.rerank(query, candidates)
+    ranked = _get_reranker().rerank(query, candidates)
     return [
         {
             "doc_id": r["doc_id"],
-            "title": _doc_registry.get(r["doc_id"], {}).get("title", r["doc_id"]),
+            "title": doc_registry.get(r["doc_id"], {}).get("title", r["doc_id"]),
             "snippet": _snippet(r["text"]),
             "score": round(r["score"], 4),
         }
