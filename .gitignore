@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.env
+.venv/
+venv/
+qdrant_data/
+qdrant_storage/
+.pytest_cache/
+.DS_Store

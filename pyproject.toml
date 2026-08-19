@@ -1,0 +1,28 @@
+[project]
+name = "rag-mcp-server"
+version = "0.1.0"
+description = "MCP server wrapping a hybrid (dense + BM25 + RRF) retrieval pipeline as stdio tools for Claude Desktop / Claude Code."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = [
+    "mcp[cli]==1.12.3",
+    "qdrant-client==1.12.1",
+    "rank-bm25==0.2.2",
+    "openai==1.58.1",
+    "sentence-transformers==3.3.1",
+    "python-dotenv==1.0.1",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==8.3.4", "pytest-mock==3.14.0"]
+
+[project.scripts]
+rag-mcp-server = "rag_mcp_server.server:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["rag_mcp_server*"]
